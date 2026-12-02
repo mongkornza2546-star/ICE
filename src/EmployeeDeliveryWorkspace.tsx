@@ -61,6 +61,14 @@ export interface EmployeeDeliveryPayload {
   approvalId?: string | null;
 }
 
+export interface EmployeeShopDirectoryEntry {
+  shop_id: string;
+  shop_code: string;
+  shop_name: string;
+  building_name: string;
+  floor_or_zone: string | null;
+}
+
 export interface EmployeePaymentPayload {
   shopId: string;
   chargeId: string;
@@ -134,6 +142,7 @@ export interface EmployeeDeliveryGateway {
   offlineReady?: boolean;
   supportsProgressiveShopCardLoading?: boolean;
   loadReferenceData(serviceDate: string): Promise<{ rounds: DeliveryRound[]; iceTypes: IceTypeOption[] }>;
+  loadShopDirectory?(): Promise<EmployeeShopDirectoryEntry[]>;
   loadShopCards(roundId: string, options?: {
     forceRefresh?: boolean;
     /** Set false to retain the capability TTL when only sales data changed. */
@@ -315,6 +324,31 @@ export function createSupabaseGateway(): EmployeeDeliveryGateway {
 
   return {
     supportsProgressiveShopCardLoading: true,
+    async loadShopDirectory() {
+      if (!supabase) throw new Error('ยังไม่ได้ตั้งค่า Supabase');
+      const { data, error } = await supabase
+        .from('shops')
+        .select('id, code, name, floor_or_zone, buildings(name)')
+        .eq('status', 'active')
+        .is('event_job_id', null)
+        .order('code');
+      if (error) throw error;
+      return ((data ?? []) as unknown as Array<{
+        id: string;
+        code: string;
+        name: string;
+        floor_or_zone: string | null;
+        buildings: { name: string } | { name: string }[] | null;
+      }>).map((shop) => ({
+        shop_id: shop.id,
+        shop_code: shop.code,
+        shop_name: shop.name,
+        building_name: Array.isArray(shop.buildings)
+          ? shop.buildings[0]?.name ?? ''
+          : shop.buildings?.name ?? '',
+        floor_or_zone: shop.floor_or_zone,
+      }));
+    },
     async loadReferenceData(serviceDate) {
       return singleFlight(referenceRequests, serviceDate, async () => {
         if (!supabase) throw new Error('ยังไม่ได้ตั้งค่า Supabase');
@@ -840,6 +874,11 @@ export function EmployeeDeliveryWorkspace({
   const [billingEligibilityLoading, setBillingEligibilityLoading] = useState(false);
   const [billingEligibilityError, setBillingEligibilityError] = useState<string | null>(null);
   const [billingEligibilityRetry, setBillingEligibilityRetry] = useState(0);
+  const [shopDirectory, setShopDirectory] = useState<EmployeeShopDirectoryEntry[]>([]);
+  const [shopDirectoryLoading, setShopDirectoryLoading] = useState(false);
+  const [shopDirectoryError, setShopDirectoryError] = useState<string | null>(null);
+  const [shopDirectorySearch, setShopDirectorySearch] = useState('');
+  const [shopDirectoryRetry, setShopDirectoryRetry] = useState(0);
   const casualCustomerButtonRef = useRef<HTMLButtonElement>(null);
   const casualCustomerBrowseScrollY = useRef(0);
   const casualCustomerReturnFocusPending = useRef(false);
@@ -862,6 +901,44 @@ export function EmployeeDeliveryWorkspace({
   });
   const anySubmittingRef = useRef(data.anySubmitting);
   anySubmittingRef.current = data.anySubmitting;
+  const showShopDirectory = isActive
+    && resolvedViewMode !== 'withdrawal'
+    && serviceDate === toBangkokDateString()
+    && !data.loadingReference
+    && !data.error
+    && data.rounds.length === 0
+    && Boolean(gateway.loadShopDirectory);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!showShopDirectory || !gateway.loadShopDirectory) {
+      setShopDirectory([]);
+      setShopDirectoryLoading(false);
+      setShopDirectoryError(null);
+      return undefined;
+    }
+
+    setShopDirectory([]);
+    setShopDirectoryLoading(true);
+    setShopDirectoryError(null);
+    void gateway.loadShopDirectory().then((shops) => {
+      if (!cancelled) setShopDirectory(shops);
+    }).catch((error: unknown) => {
+      if (!cancelled) setShopDirectoryError(getErrorMessage(error));
+    }).finally(() => {
+      if (!cancelled) setShopDirectoryLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [gateway, showShopDirectory, shopDirectoryRetry]);
+
+  const directorySearchTerm = shopDirectorySearch.trim().toLocaleLowerCase();
+  const filteredDirectoryShops = directorySearchTerm
+    ? shopDirectory.filter((shop) => (
+      `${shop.shop_code} ${shop.shop_name} ${shop.building_name} ${shop.floor_or_zone ?? ''}`
+        .toLocaleLowerCase()
+        .includes(directorySearchTerm)
+    ))
+    : shopDirectory;
 
   useEffect(() => {
     let cancelled = false;
@@ -1248,16 +1325,69 @@ export function EmployeeDeliveryWorkspace({
       ) : null}
 
       {openRounds.length === 0 ? (
-        <section className="employee-state" aria-labelledby="employee-no-open-round">
-          <WarningCircle aria-hidden="true" size={42} />
-          <h2 id="employee-no-open-round">{isBackdatedBilling
-            ? translateUi('วันที่นี้ไม่มีงานประจำวันที่บันทึกได้')
-            : translateUi('ยังไม่มีงานประจำวันที่เปิดอยู่')}</h2>
-          <p>{isBackdatedBilling
-            ? translateUi('ตรวจสอบว่าวันที่เลือกมีงานประจำวันและไม่ได้ยกเลิก แล้วโหลดข้อมูลอีกครั้ง')
-            : translateUi('ให้หัวหน้าตรวจสอบการเริ่มงานและสถานะงานประจำวันของวันที่เลือก แล้วโหลดข้อมูลอีกครั้ง')}</p>
-          <button className="employee-text-button" disabled={data.loadingReference} onClick={data.retryLoad} type="button">{translateUi('โหลดงานประจำวันอีกครั้ง')}</button>
-        </section>
+        <>
+          <section className="employee-state" aria-labelledby="employee-no-open-round">
+            <WarningCircle aria-hidden="true" size={42} />
+            <h2 id="employee-no-open-round">{isBackdatedBilling
+              ? translateUi('วันที่นี้ไม่มีงานประจำวันที่บันทึกได้')
+              : translateUi('ยังไม่มีงานประจำวันที่เปิดอยู่')}</h2>
+            <p>{isBackdatedBilling
+              ? translateUi('ตรวจสอบว่าวันที่เลือกมีงานประจำวันและไม่ได้ยกเลิก แล้วโหลดข้อมูลอีกครั้ง')
+              : translateUi('ให้หัวหน้าตรวจสอบการเริ่มงานและสถานะงานประจำวันของวันที่เลือก แล้วโหลดข้อมูลอีกครั้ง')}</p>
+            <button className="employee-text-button" disabled={data.loadingReference} onClick={data.retryLoad} type="button">{translateUi('โหลดงานประจำวันอีกครั้ง')}</button>
+          </section>
+          {showShopDirectory ? (
+            <section className="employee-shop-directory" aria-labelledby="employee-shop-directory-title">
+              <div className="employee-shop-directory__heading">
+                <div>
+                  <h2 id="employee-shop-directory-title">{translateUi('รายชื่อร้านที่เปิดใช้งาน')}</h2>
+                  <p>{translateUi('ดูรายชื่อร้านได้ แต่ยังลงยอดไม่ได้จนกว่าหัวหน้าจะเปิดงานประจำวัน')}</p>
+                </div>
+                {!shopDirectoryLoading && !shopDirectoryError
+                  ? <span>{shopDirectory.length} {translateUi('ร้าน')}</span>
+                  : null}
+              </div>
+              {shopDirectoryLoading ? <p className="employee-shop-directory__message">{translateUi('กำลังโหลดรายชื่อร้าน…')}</p> : null}
+              {shopDirectoryError ? (
+                <div className="employee-shop-directory__error" role="alert">
+                  <span>{shopDirectoryError}</span>
+                  <button onClick={() => setShopDirectoryRetry((attempt) => attempt + 1)} type="button">
+                    {translateUi('ลองโหลดรายชื่อร้าน')}
+                  </button>
+                </div>
+              ) : null}
+              {!shopDirectoryLoading && !shopDirectoryError && shopDirectory.length > 0 ? (
+                <>
+                  <label className="employee-shop-directory__search">
+                    <span>{translateUi('ค้นหาร้าน')}</span>
+                    <input
+                      onChange={(event) => setShopDirectorySearch(event.target.value)}
+                      placeholder={translateUi('ค้นรหัสหรือชื่อร้าน')}
+                      value={shopDirectorySearch}
+                    />
+                  </label>
+                  <ul className="employee-shop-directory__list">
+                    {filteredDirectoryShops.map((shop) => (
+                      <li key={shop.shop_id}>
+                        <span className="employee-shop-directory__code">{shop.shop_code}</span>
+                        <span className="employee-shop-directory__details">
+                          <strong>{shop.shop_name}</strong>
+                          <small>{[shop.building_name, shop.floor_or_zone].filter(Boolean).join(' · ')}</small>
+                        </span>
+                      </li>
+                    ))}
+                    {filteredDirectoryShops.length === 0 ? (
+                      <li className="employee-shop-directory__message">{translateUi('ไม่พบร้านที่ค้นหา')}</li>
+                    ) : null}
+                  </ul>
+                </>
+              ) : null}
+              {!shopDirectoryLoading && !shopDirectoryError && shopDirectory.length === 0 ? (
+                <p className="employee-shop-directory__message">{translateUi('ไม่พบร้าน')}</p>
+              ) : null}
+            </section>
+          ) : null}
+        </>
       ) : (
         <>
           {resolvedViewMode === 'withdrawal' || resolvedViewMode === 'combined' ? (
