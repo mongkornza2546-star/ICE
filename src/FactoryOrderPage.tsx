@@ -97,6 +97,7 @@ export function FactoryOrderPage() {
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const summaryRequestId = useRef(0);
+  const quantityInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const activeSelection = useRef(`${serviceDate}:${truckId}`);
   activeSelection.current = `${serviceDate}:${truckId}`;
 
@@ -383,7 +384,7 @@ export function FactoryOrderPage() {
                   <span>{translateUi('สต็อกรถปัจจุบัน')}</span>
                   <span>{translateUi('หลังยืนยัน')}</span>
                 </div>
-                {iceTypes.map((ice) => {
+                {iceTypes.map((ice, index) => {
                   const draftQuantity = quantities[ice.ice_type_id] ?? 0;
                   return (
                     <div className="factory-order-line" key={ice.ice_type_id}>
@@ -401,9 +402,15 @@ export function FactoryOrderPage() {
                         <input
                           aria-label={translateUi('จำนวน {0}', { 0: ice.ice_type_name })}
                           disabled={isActionSubmitting}
+                          onKeyDown={(event) => {
+                            if (event.code !== 'Space' && event.key !== ' ') return;
+                            event.preventDefault();
+                            quantityInputRefs.current[index + 1]?.focus();
+                          }}
                           min={0}
                           onChange={(event) => updateQuantity(ice, Number(event.target.value) || 0)}
                           placeholder="0"
+                          ref={(element) => { quantityInputRefs.current[index] = element; }}
                           step={1}
                           type="number"
                           value={draftQuantity === 0 ? '' : draftQuantity}
